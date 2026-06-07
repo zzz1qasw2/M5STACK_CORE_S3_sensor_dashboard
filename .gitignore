@@ -1,0 +1,27 @@
+# PlatformIO build artifacts
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Compiled binaries
+*.elf
+*.bin
+*.hex
+*.uf2
+
+# Local build cache
+.cache/
+build/
+
+# Debug logs
+*.log
+serial.log
+EOF
+echo ".gitignore created"
+ls -la ~/M5STACK_CORE_S3_sensor_dashboard/

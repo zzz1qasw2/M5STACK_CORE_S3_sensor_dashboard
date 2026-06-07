@@ -1,0 +1,562 @@
+/*
+ * 🦞 Sensor Dashboard — M5Stack CoreS3
+ *
+ * 4-page touch-driven sensor dashboard:
+ *   Page 0: Light & Proximity  (LTR-553 via M5CoreS3.Ltr553)
+ *   Page 1: Attitude           (BMI270 accel → roll/pitch + 2D level)
+ *   Page 2: IMU Raw            (BMI270 accel/gyro, BMM150 mag)
+ *   Page 3: System Info        (WiFi IP, RSSI, NTP time, chip)
+ *
+ * Touch: use M5Unified flick gesture (wasFlicked + deltaX).
+ *
+ * Author: 小陌 🦞
+ * Date:   2026-06-07
+ */
+
+#include <Arduino.h>
+#include <M5Unified.h>
+#include <M5CoreS3.h>
+#include <WiFi.h>
+#include <time.h>
+
+// ===== Configuration =====
+static constexpr const char* WIFI_SSID     = "ZZZ";
+static constexpr const char* WIFI_PASSWORD = "***";
+
+// POSIX TZ for Asia/Shanghai = UTC+8. Format: STD<OFFSET>
+static constexpr const char* NTP_TZ = "CST-8";
+static constexpr const char* NTP_SERVER1 = "ntp.aliyun.com";
+static constexpr const char* NTP_SERVER2 = "time.windows.com";
+
+// ===== Page state =====
+enum PageId : uint8_t { PAGE_LIGHT = 0, PAGE_ATTITUDE, PAGE_IMU, PAGE_SYSTEM, PAGE_COUNT };
+static constexpr const char* PAGE_TITLES[] = {
+    "Light & Proximity",
+    "Attitude",
+    "IMU Raw",
+    "System Info",
+};
+
+struct SensorData {
+    // LTR-553 (valid bits: ALS 16-bit, PS 11-bit)
+    uint16_t als = 0;       // CH1-equivalent ambient light, gain-dependent
+    uint16_t ps  = 0;       // proximity 0..2047
+    bool     ltrOk = false;
+
+    // BMI270 + BMM150 (via Sensor Hub)
+    float ax = 0, ay = 0, az = 0;  // g
+    float gx = 0, gy = 0, gz = 0;  // deg/s
+    float mx = 0, my = 0, mz = 0;  // µT
+    float roll = 0, pitch = 0;     // deg
+    bool  imuOk = false, magOk = false;
+
+    // Zero-point offsets (set by long-press calibrate on Attitude page)
+    float ax0 = 0, ay0 = 0, az0 = 0;
+
+    // System
+    String  ip;
+    int32_t rssi    = 0;
+    bool    wifiOk  = false;
+    bool    ntpOk   = false;
+};
+
+static SensorData g_data;
+static PageId     g_page     = PAGE_LIGHT;
+static uint32_t   g_lastDraw = 0;
+static uint32_t   g_bootMs   = 0;
+
+static constexpr uint32_t FRAME_MS    =  33;   // ~30 FPS redraw — kills flicker
+static constexpr uint32_t SENSOR_MS   =  50;   // 20 Hz sensor read
+static uint32_t g_lastSensor = 0;
+
+// Long-press calibration state
+static bool     g_calibPressed     = false;
+static uint32_t g_calibStartMs     = 0;
+static bool     g_calibTriggered   = false;   // set once per hold to avoid repeat-fires
+static constexpr uint32_t CALIB_HOLD_MS = 1000;
+
+// ===== Forward decls =====
+static void ui_init();
+static void ui_loop();
+static void drawHeader();
+static void drawStatusBar();
+static void drawPageLight();
+static void drawPageAttitude();
+static void drawPageImu();
+static void drawPageSystem();
+static void drawNavDots();
+static void handleTouch();
+static void sensors_update();
+static void wifi_connect();
+static void ntp_sync();
+static void ltr_init();
+
+// Off-screen drawing buffer — eliminates mid-screen flicker by composing each
+// frame in PSRAM and pushing the whole thing in a single SPI transaction.
+static LGFX_Sprite frame(&M5.Display);
+
+// ===== Setup =====
+void setup() {
+    Serial.begin(115200);
+    delay(200);
+    Serial.println("\n[Boot] Sensor Dashboard for CoreS3");
+    Serial.println("[Boot] step 1: M5.begin");
+
+    auto cfg = M5.config();
+    cfg.internal_imu = true;   // BMI270
+    cfg.external_imu = false;
+    cfg.led_brightness = 64;
+    M5.begin(cfg);
+    Serial.println("[Boot] step 2: M5.begin done");
+
+    // Configure REAL display + show splash first (sprite not ready yet)
+    M5.Display.setRotation(1);    // landscape: 320x240
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(TFT_CYAN);
+    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.setCursor(40, 100);
+    M5.Display.println("Sensor Dashboard");
+    M5.Display.setTextColor(TFT_WHITE);
+    M5.Display.setCursor(70, 140);
+    M5.Display.setTextSize(1);
+    M5.Display.println("v0.2  by \xF0\x9F\xA6\x9E");
+    Serial.println("[Boot] step 3: splash done");
+
+    // Allocate 320x240 RGB565 sprite in PSRAM (~150KB) for flicker-free UI
+    frame.setPsram(true);
+    Serial.println("[Boot] step 4: setPsram done");
+    if (!frame.createSprite(320, 240)) {
+        Serial.println("[Sprite] create failed — falling back to direct draw");
+    } else {
+        Serial.println("[Sprite] OK (PSRAM)");
+        M5.Display.setRotation(1);    // sprite needs its own rotation
+    }
+    Serial.println("[Boot] step 5: sprite init done");
+
+    g_bootMs = millis();
+
+    // LTR-553 init via official M5CoreS3 driver
+    ltr_init();
+    Serial.printf("[LTR-553] %s\n", g_data.ltrOk ? "OK" : "FAIL");
+
+    // IMU ready?
+    g_data.imuOk = M5.Imu.isEnabled();
+    Serial.printf("[IMU] enabled=%d\n", g_data.imuOk);
+
+    // WiFi + NTP
+    wifi_connect();
+    ntp_sync();
+
+    ui_init();
+
+    Serial.println("[Boot] Ready. Flick left/right to switch pages.");
+}
+
+// ===== Loop =====
+void loop() {
+    M5.update();
+
+    if (millis() - g_lastSensor >= SENSOR_MS) {
+        sensors_update();
+        g_lastSensor = millis();
+    }
+    if (millis() - g_lastDraw >= FRAME_MS) {
+        ui_loop();
+        g_lastDraw = millis();
+    }
+
+    handleTouch();
+    delay(5);
+}
+
+// ===== Sensor update =====
+static void sensors_update() {
+    // LTR-553 — read once per loop tick
+    if (g_data.ltrOk) {
+        // PS returns 0..2047 (11-bit); ALS returns 0..65535 (16-bit, gain-dependent)
+        g_data.ps  = CoreS3.Ltr553.getPsValue();
+        g_data.als = CoreS3.Ltr553.getAlsValue();
+    }
+
+    // IMU
+    if (g_data.imuOk) {
+        g_data.imuOk = M5.Imu.getAccel(&g_data.ax, &g_data.ay, &g_data.az);
+        M5.Imu.getGyro (&g_data.gx, &g_data.gy, &g_data.gz);
+        g_data.magOk = M5.Imu.getMag(&g_data.mx, &g_data.my, &g_data.mz);
+
+        g_data.roll  = atan2f(g_data.ay - g_data.ay0, g_data.az - g_data.az0) * 57.2957795f;
+        g_data.pitch = atan2f(-(g_data.ax - g_data.ax0), sqrtf((g_data.ay - g_data.ay0)*(g_data.ay - g_data.ay0) + (g_data.az - g_data.az0)*(g_data.az - g_data.az0))) * 57.2957795f;
+    }
+
+    if (g_data.wifiOk) g_data.rssi = WiFi.RSSI();
+}
+
+// ===== LTR-553 init via official driver =====
+static void ltr_init() {
+    Ltr5xx_Init_Basic_Para para = LTR5XX_BASE_PARA_CONFIG_DEFAULT;
+    // Tweak defaults for dashboard use
+    para.als_gain            = LTR5XX_ALS_GAIN_1X;        // default, good indoor
+    para.als_measurement_rate= LTR5XX_ALS_MEASUREMENT_RATE_200MS;
+    para.ps_measurement_rate = LTR5XX_PS_MEASUREMENT_RATE_100MS;
+
+    if (CoreS3.Ltr553.begin(&para)) {
+        CoreS3.Ltr553.setPsMode (LTR5XX_PS_ACTIVE_MODE);
+        CoreS3.Ltr553.setAlsMode(LTR5XX_ALS_ACTIVE_MODE);
+        g_data.ltrOk = true;
+    } else {
+        g_data.ltrOk = false;
+    }
+}
+
+// ===== WiFi =====
+static void wifi_connect() {
+    Serial.printf("[WiFi] Connecting to %s ", WIFI_SSID);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+    uint8_t tries = 0;
+    while (WiFi.status() != WL_CONNECTED && tries++ < 30) {
+        delay(500);
+        Serial.print(".");
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+        g_data.wifiOk = true;
+        g_data.ip     = WiFi.localIP().toString();
+        Serial.printf("\n[WiFi] IP %s, RSSI %d\n", g_data.ip.c_str(), WiFi.RSSI());
+    } else {
+        Serial.println("\n[WiFi] FAIL — continuing offline");
+    }
+}
+
+// ===== NTP =====
+static void ntp_sync() {
+    if (!g_data.wifiOk) return;
+    configTzTime(NTP_TZ, NTP_SERVER1, NTP_SERVER2);
+    struct tm timeinfo;
+    for (int i = 0; i < 10; i++) {
+        if (getLocalTime(&timeinfo, 1000)) {
+            g_data.ntpOk = true;
+            Serial.printf("[NTP] synced: %04d-%02d-%02d %02d:%02d:%02d\n",
+                          timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+                          timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+            return;
+        }
+    }
+    Serial.println("[NTP] sync failed");
+}
+
+// ===== UI =====
+static void ui_init() {
+    M5.Display.fillScreen(TFT_BLACK);
+    drawHeader();
+    drawNavDots();
+}
+
+static void ui_loop() {
+    // Draw into the sprite first, then push once to the display. This avoids
+    // the "erase then redraw" mid-screen flicker users see with direct draws.
+    if (frame.getBuffer() == nullptr) {
+        // Fallback: sprite unavailable — just draw direct (with mid-screen flash)
+        M5.Display.fillScreen(TFT_BLACK);
+        drawHeader();
+        drawStatusBar();
+        switch (g_page) {
+            case PAGE_LIGHT:    drawPageLight();    break;
+            case PAGE_ATTITUDE: drawPageAttitude(); break;
+            case PAGE_IMU:      drawPageImu();      break;
+            case PAGE_SYSTEM:   drawPageSystem();   break;
+            default: break;
+        }
+        drawNavDots();
+        return;
+    }
+
+    // Sprite path — draw into M5.Display, then push
+    M5.Display.fillScreen(TFT_BLACK);
+    drawHeader();
+    drawStatusBar();
+    switch (g_page) {
+        case PAGE_LIGHT:    drawPageLight();    break;
+        case PAGE_ATTITUDE: drawPageAttitude(); break;
+        case PAGE_IMU:      drawPageImu();      break;
+        case PAGE_SYSTEM:   drawPageSystem();   break;
+        default: break;
+    }
+    drawNavDots();
+    frame.pushSprite(0, 0);
+}
+
+static void drawHeader() {
+    M5.Display.fillRect(0, 0, 320, 24, 0x001F);
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(TFT_WHITE);
+    M5.Display.setCursor(8, 4);
+    M5.Display.printf("%d/%d %s", g_page + 1, (int)PAGE_COUNT, PAGE_TITLES[g_page]);
+    M5.Display.fillCircle(304, 12, 5, g_data.wifiOk ? TFT_GREEN : TFT_RED);
+}
+
+static void drawStatusBar() {
+    M5.Display.fillRect(0, 224, 320, 16, 0x18E3);
+    M5.Display.setTextSize(1);
+    M5.Display.setTextColor(TFT_WHITE);
+    M5.Display.setCursor(4, 226);
+    uint32_t up = (millis() - g_bootMs) / 1000;
+    M5.Display.printf("up %02u:%02u  heap %uKB  fps~%u",
+                      up / 60, up % 60,
+                      (uint32_t)(ESP.getFreeHeap() / 1024),
+                      (uint32_t)(1000 / FRAME_MS));
+}
+
+static void drawNavDots() {
+    for (uint8_t i = 0; i < PAGE_COUNT; i++) {
+        uint16_t c = (i == g_page) ? TFT_CYAN : 0x4208;
+        M5.Display.fillCircle(308, 60 + i * 40, 4, c);
+    }
+}
+
+static void drawPageLight() {
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(g_data.ltrOk ? TFT_WHITE : TFT_RED);
+    M5.Display.setCursor(8, 40);
+    M5.Display.printf("LTR-553: %s", g_data.ltrOk ? "OK" : "OFFLINE");
+
+    // Proximity (big)
+    M5.Display.setTextSize(3);
+    M5.Display.setTextColor(TFT_CYAN);
+    M5.Display.setCursor(8, 68);
+    M5.Display.printf("PS %4u", g_data.ps);
+
+    int pBarW = (int)((uint32_t)g_data.ps * 304 / 2047);
+    M5.Display.fillRect(8, 110, 304, 12, 0x2945);
+    M5.Display.fillRect(8, 110, pBarW, 12, TFT_CYAN);
+
+    // Ambient Light (big)
+    M5.Display.setTextSize(3);
+    M5.Display.setTextColor(TFT_YELLOW);
+    M5.Display.setCursor(8, 140);
+    M5.Display.printf("ALS %5u", g_data.als);
+
+    // Bar mapped to first 65535 counts, with low/high gain ranges
+    int aBarW = (int)((uint32_t)g_data.als * 304 / 65535);
+    M5.Display.fillRect(8, 182, 304, 12, 0x2945);
+    M5.Display.fillRect(8, 182, aBarW, 12, TFT_YELLOW);
+
+    M5.Display.setTextSize(1);
+    M5.Display.setCursor(8, 204);
+    M5.Display.setTextColor(0x7BEF);
+    M5.Display.printf("PS=11bit  ALS=16bit  (gain 1x)");
+}
+
+static void drawPageAttitude() {
+    M5.Display.setTextSize(2);
+    M5.Display.setCursor(8, 40);
+    M5.Display.setTextColor(TFT_WHITE);
+    M5.Display.printf("Roll  %+6.1f\xC2\xB0", g_data.roll);
+
+    M5.Display.setCursor(8, 70);
+    M5.Display.printf("Pitch %+6.1f\xC2\xB0", g_data.pitch);
+
+    int cx = 160, cy = 160;
+    int r  = 60;
+    M5.Display.drawCircle(cx, cy, r, TFT_DARKGREY);
+    M5.Display.drawCircle(cx, cy, 2, TFT_WHITE);
+
+    float rad = g_data.roll * 0.0174533f;
+    int dx = (int)(r * cosf(rad));
+    int dy = (int)(r * sinf(rad));
+    int py = (int)constrain(g_data.pitch * 1.5f, -40.0f, 40.0f);
+    M5.Display.drawLine(cx - dx, cy - dy + py, cx + dx, cy + dy + py, TFT_GREEN);
+
+    for (int p = -30; p <= 30; p += 10) {
+        int ty = cy + (int)(p * 1.5f) - (int)(g_data.pitch * 1.5f);
+        int len = (p == 0) ? 24 : 12;
+        M5.Display.drawLine(cx - len, ty, cx + len, ty, TFT_DARKGREY);
+    }
+
+    M5.Display.setTextSize(1);
+    M5.Display.setTextColor(0x7BEF);
+    M5.Display.setCursor(8, 200);
+    M5.Display.printf("aXYZ=(%+.2f,%+.2f,%+.2f)g  gXYZ=(%+.0f,%+.0f,%+.0f)",
+                      g_data.ax, g_data.ay, g_data.az,
+                      g_data.gx, g_data.gy, g_data.gz);
+
+    // Calibration hint + live progress bar while held
+    M5.Display.setCursor(8, 212);
+    if (g_calibPressed && !g_calibTriggered) {
+        uint32_t held = millis() - g_calibStartMs;
+        uint16_t c = TFT_YELLOW;
+        M5.Display.setTextColor(c);
+        M5.Display.printf("[hold 1s to set zero] %u%%", (uint32_t)(held * 100 / CALIB_HOLD_MS));
+    } else if (g_calibTriggered) {
+        M5.Display.setTextColor(TFT_GREEN);
+        M5.Display.printf("ZERO SET  ax0=%+.2f ay0=%+.2f az0=%+.2f",
+                          g_data.ax0, g_data.ay0, g_data.az0);
+    } else {
+        M5.Display.setTextColor(0x7BEF);
+        M5.Display.printf("hold center 1s to recalibrate zero");
+    }
+}
+
+static void drawPageImu() {
+    M5.Display.setTextSize(2);
+
+    M5.Display.setCursor(8, 36);
+    M5.Display.setTextColor(TFT_CYAN);
+    M5.Display.printf("Accel g");
+    M5.Display.setTextColor(TFT_WHITE);
+    M5.Display.setCursor(8, 56);
+    M5.Display.printf("X %+1.3f", g_data.ax);
+    M5.Display.setCursor(8, 74);
+    M5.Display.printf("Y %+1.3f", g_data.ay);
+    M5.Display.setCursor(8, 92);
+    M5.Display.printf("Z %+1.3f", g_data.az);
+
+    M5.Display.setCursor(168, 36);
+    M5.Display.setTextColor(TFT_YELLOW);
+    M5.Display.printf("Gyro dps");
+    M5.Display.setTextColor(TFT_WHITE);
+    M5.Display.setCursor(168, 56);
+    M5.Display.printf("X %+5.0f", g_data.gx);
+    M5.Display.setCursor(168, 74);
+    M5.Display.printf("Y %+5.0f", g_data.gy);
+    M5.Display.setCursor(168, 92);
+    M5.Display.printf("Z %+5.0f", g_data.gz);
+
+    M5.Display.setCursor(8, 122);
+    M5.Display.setTextColor(TFT_MAGENTA);
+    M5.Display.printf("Mag uT  %s", g_data.magOk ? "" : "(offline)");
+    M5.Display.setTextColor(TFT_WHITE);
+    M5.Display.setCursor(8, 142);
+    M5.Display.printf("X %+5.1f", g_data.mx);
+    M5.Display.setCursor(8, 160);
+    M5.Display.printf("Y %+5.1f", g_data.my);
+    M5.Display.setCursor(8, 178);
+    M5.Display.printf("Z %+5.1f", g_data.mz);
+
+    M5.Display.setTextSize(1);
+    M5.Display.setCursor(168, 142);
+    M5.Display.setTextColor(0x7BEF);
+    M5.Display.printf("BMI270 + BMM150");
+    M5.Display.setCursor(168, 158);
+    M5.Display.printf("via Sensor Hub");
+    M5.Display.setCursor(168, 200);
+    M5.Display.printf("imu: %s", g_data.imuOk ? "ok" : "FAIL");
+}
+
+static void drawPageSystem() {
+    M5.Display.setTextSize(2);
+    M5.Display.setCursor(8, 40);
+    M5.Display.setTextColor(TFT_WHITE);
+
+    M5.Display.setTextColor(g_data.wifiOk ? TFT_GREEN : TFT_RED);
+    M5.Display.printf("WiFi %s", g_data.wifiOk ? "OK" : "OFF");
+    M5.Display.setTextColor(TFT_WHITE);
+    M5.Display.setCursor(8, 60);
+    M5.Display.printf("IP  %s", g_data.wifiOk ? g_data.ip.c_str() : "-");
+    M5.Display.setCursor(8, 80);
+    M5.Display.printf("RSSI %d dBm", g_data.rssi);
+
+    M5.Display.setCursor(8, 110);
+    M5.Display.setTextColor(TFT_CYAN);
+    M5.Display.printf("Time (CST)");
+    M5.Display.setTextSize(3);
+    M5.Display.setTextColor(g_data.ntpOk ? TFT_WHITE : TFT_DARKGREY);
+    M5.Display.setCursor(8, 130);
+    if (g_data.ntpOk) {
+        struct tm t;
+        if (getLocalTime(&t, 0)) {
+            M5.Display.printf("%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+        } else {
+            M5.Display.printf("--:--:--");
+        }
+    } else {
+        M5.Display.printf("--:--:--");
+    }
+
+    M5.Display.setTextSize(1);
+    M5.Display.setCursor(8, 172);
+    M5.Display.setTextColor(0x7BEF);
+    M5.Display.printf("ESP32-S3  %u MHz  dual-core", ESP.getCpuFreqMHz());
+    M5.Display.setCursor(8, 184);
+    M5.Display.printf("Flash %u KB  PSRAM %u KB",
+                      (uint32_t)(ESP.getFlashChipSize() / 1024),
+                      (uint32_t)(ESP.getPsramSize() / 1024));
+    M5.Display.setCursor(8, 196);
+    M5.Display.printf("SDK %s  heap %u KB",
+                      ESP.getSdkVersion(),
+                      (uint32_t)(ESP.getFreeHeap() / 1024));
+    M5.Display.setCursor(8, 210);
+    M5.Display.printf("LTR %s  IMU %s  Mag %s",
+                      g_data.ltrOk ? "ok" : "no",
+                      g_data.imuOk ? "ok" : "no",
+                      g_data.magOk ? "ok" : "no");
+}
+
+// ===== Touch — use M5Unified flick state machine =====
+//
+// Flick left/right  → page switch
+// Tap edge          → page switch
+// Long-press center → on Attitude page, recalibrate zero-point
+//
+static void handleTouch() {
+    auto touch = M5.Touch.getDetail();
+
+    // Flick wins over everything
+    if (touch.wasFlicked()) {
+        if (touch.deltaX() < 0) {
+            g_page = (PageId)((g_page + 1) % PAGE_COUNT);
+        } else if (touch.deltaX() > 0) {
+            g_page = (PageId)((g_page + PAGE_COUNT - 1) % PAGE_COUNT);
+        }
+        // Flick releases the long-press tracker
+        g_calibPressed   = false;
+        g_calibTriggered = false;
+        return;
+    }
+
+    if (touch.wasClicked()) {
+        // Edge tap → nav
+        if (touch.x < 40) {
+            g_page = (PageId)((g_page + PAGE_COUNT - 1) % PAGE_COUNT);
+        } else if (touch.x > 280) {
+            g_page = (PageId)((g_page + 1) % PAGE_COUNT);
+        }
+        g_calibPressed   = false;
+        g_calibTriggered = false;
+        return;
+    }
+
+    // Long-press calibration: only on Attitude page, only when touch in center
+    if (g_page != PAGE_ATTITUDE) {
+        g_calibPressed   = false;
+        g_calibTriggered = false;
+        return;
+    }
+
+    if (touch.isPressed()) {
+        // Center area: 80..240 in x, 60..200 in y (avoid edges that navigate)
+        if (touch.x >= 80 && touch.x <= 240 && touch.y >= 60 && touch.y <= 200) {
+            if (!g_calibPressed) {
+                g_calibPressed   = true;
+                g_calibStartMs   = millis();
+                g_calibTriggered = false;
+            } else if (!g_calibTriggered && (millis() - g_calibStartMs >= CALIB_HOLD_MS)) {
+                // FIRE: capture current accel as new zero point
+                g_data.ax0 = g_data.ax;
+                g_data.ay0 = g_data.ay;
+                g_data.az0 = g_data.az;
+                g_calibTriggered = true;
+                Serial.printf("[CAL] zero set: ax0=%.3f ay0=%.3f az0=%.3f\n",
+                              g_data.ax0, g_data.ay0, g_data.az0);
+            }
+        } else {
+            // Pressed outside center — not for us
+            g_calibPressed   = false;
+            g_calibTriggered = false;
+        }
+    } else {
+        // Released
+        g_calibPressed   = false;
+        g_calibTriggered = false;
+    }
+}
